@@ -6,13 +6,25 @@
     <div class="section-head"><h2>Actas de Entrega</h2></div>
     <div class="table-wrap">
       <table>
-        <thead><tr>{% for h in ["Fecha","Usuario","Nombre","DNI","Fecha de Entrega","Nombre del documento generado"] %}<th>{{ h }}</th>{% endfor %}<th></th></tr></thead>
+        <thead><tr>{% for h in ["Fecha","Usuario","Nombre","DNI","Fecha de Entrega","Nombre del documento generado","Estado"] %}<th>{{ h }}</th>{% endfor %}<th>Acción</th></tr></thead>
         <tbody>
           {% for row in actas %}
           <tr>
-            <td>{{ row["Fecha"] }}</td><td>{{ row["Usuario"] }}</td><td>{{ row["Nombre"] }}</td><td>{{ row["DNI"] }}</td><td>{{ row["Fecha de Entrega"] }}</td><td>{{ row["Nombre del documento generado"] }}</td>
-            <td>{% if row["Nombre del documento generado"] %}<a href="{{ url_for('acta_download', filename=row['Nombre del documento generado']) }}">Abrir</a>{% endif %}</td>
+            <td>{{ row.fecha }}</td><td>{{ row.usuario }}</td><td>{{ row.nombre }}</td><td>{{ row.dni }}</td><td>{{ row.fecha_entrega }}</td><td>{{ row.filename }}</td>
+            <td>{{ row.status }}</td>
+            <td>
+              {% if row.status in ['Original', 'Regenerada'] %}
+              <a href="{{ url_for('acta_pdf', acta_id=row.id) }}">Abrir</a>
+              {% elif row.can_regenerate and level >= 3 %}
+              <form method="post" action="{{ url_for('acta_regenerate', acta_id=row.id) }}">
+                <input type="hidden" name="csrf" value="{{ acta_csrf() }}">
+                <button>Regenerar</button>
+              </form>
+              {% endif %}
+            </td>
           </tr>
+          {% else %}
+          <tr><td colspan="8">No hay actas para mostrar.</td></tr>
           {% endfor %}
         </tbody>
       </table>

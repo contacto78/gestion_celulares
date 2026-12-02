@@ -52,7 +52,11 @@
             <td>{{ row.dni }}</td><td>{{ row.celular }}</td><td>{{ row.plan }}</td><td>{{ row.tipo_plan }}</td><td>{{ row.modelo }}</td><td>{{ row.gama }}</td><td>{{ row.imei }}</td><td>{{ row.situacion }}</td>
             <td class="actions">
               {% if level >= 2 %}
-              <form method="post" action="{{ url_for('assignment_acta', imei=row.imei) }}"><button>Acta</button></form>
+              <form method="post" action="{{ url_for('assignment_acta', imei=row.imei) }}">
+                <input type="hidden" name="csrf" value="{{ acta_csrf() }}">
+                <input type="hidden" name="acta_id" value="{{ new_acta_id() }}">
+                <button>Acta</button>
+              </form>
               <details class="context-menu action-menu">
                 <summary>Recuperar</summary>
                 <form class="context-form" method="post" action="{{ url_for('assignment_state', imei=row.imei) }}">

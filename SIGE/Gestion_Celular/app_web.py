@@ -1,20 +1,23 @@
 from __future__ import annotations
 
-import json
 import os
-import platform
 import re
+import secrets
 import shutil
-import subprocess
 import tempfile
-import zipfile
 from datetime import datetime, timedelta
 from functools import wraps
+from io import BytesIO
 from pathlib import Path
+from uuid import UUID, uuid4
 
 from flask import (
     Flask,
+    abort,
     flash,
+    g,
+    has_request_context,
+    make_response,
     redirect,
     render_template,
     request,
@@ -30,14 +33,14 @@ from reportlab.lib.units import cm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from werkzeug.utils import secure_filename
 
+from acta_storage import ActaStorage, StorageError
+from workbook_storage import WorkbookStorage
+
 
 BASE = Path(__file__).resolve().parent
 DATA_BASE = Path(os.environ.get("SIGE_DATA_DIR", BASE))
 EXCEL = DATA_BASE / "Base_Datos_Celulares.xlsx"
-ACTAS = DATA_BASE / "Actas Generadas"
-TEMPLATE = DATA_BASE / "Acta de Entrega.docx"
 SOURCE_EXCEL = BASE / "Base_Datos_Celulares.xlsx"
-SOURCE_TEMPLATE = BASE / "Acta de Entrega.docx"
 
 STATES = ["Disponible", "Asignado", "Mantenimiento", "Baja"]
 EQUIP_STATES = ["Equipo nuevo", "Equipo seminuevo"]
@@ -54,8 +57,12 @@ app = Flask(
     template_folder=str(BASE / "templates_web"),
     static_folder=str(BASE / "static_web"),
 )
-app.config["SECRET_KEY"] = os.environ.get("SIGE_SECRET_KEY", "cambie-esta-clave-en-produccion")
+app.config["SECRET_KEY"] = os.environ.get("SIGE_SECRET_KEY") or secrets.token_hex(32)
+if os.environ.get("VERCEL"):
+    app.config["SESSION_COOKIE_SECURE"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
+app.config["WORKBOOK_IN_SUPABASE"] = os.environ.get("SIGE_WORKBOOK_STORAGE") == "supabase"
 
 
 def sha(s):
@@ -69,7 +76,44 @@ def now():
 
 
 def book():
+    if app.config["WORKBOOK_IN_SUPABASE"] and has_request_context():
+        if "workbook_bytes" not in g:
+            g.workbook_version, g.workbook_bytes = WorkbookStorage().load()
+        return load_workbook(BytesIO(g.workbook_bytes))
     return load_workbook(EXCEL)
+
+
+def save_book(wb):
+    if app.config["WORKBOOK_IN_SUPABASE"] and has_request_context():
+        buffer = BytesIO()
+        wb.save(buffer)
+        g.workbook_bytes = buffer.getvalue()
+        g.workbook_dirty = True
+        return
+    wb.save(EXCEL)
+
+
+@app.after_request
+def finish_workbook_request(response):
+    if request.path.startswith("/actas") or request.path.endswith("/acta"):
+        response.headers["Cache-Control"] = "private, no-store"
+    if not g.get("workbook_dirty") or response.status_code >= 400:
+        return response
+    try:
+        if WorkbookStorage().save(g.workbook_version, g.workbook_bytes):
+            return response
+    except StorageError as exc:
+        session.pop("_flashes", None)
+        return make_response(render_template("workbook_error.html", message=str(exc)), 503)
+    session.pop("_flashes", None)
+    return make_response(render_template(
+        "workbook_error.html", message="Otro usuario actualizó el libro. Vuelve a la pantalla anterior y recarga antes de reintentar."
+    ), 409)
+
+
+@app.errorhandler(StorageError)
+def workbook_unavailable(exc):
+    return render_template("workbook_error.html", message=str(exc)), 503
 
 
 def fmt_date(value):
@@ -92,11 +136,8 @@ def fmt_date(value):
 def initialize_runtime_files():
     """Prepara archivos editables para runtimes serverless como Vercel."""
     EXCEL.parent.mkdir(parents=True, exist_ok=True)
-    ACTAS.mkdir(parents=True, exist_ok=True)
     if not EXCEL.exists() and SOURCE_EXCEL.exists():
         shutil.copy2(SOURCE_EXCEL, EXCEL)
-    if not TEMPLATE.exists() and SOURCE_TEMPLATE.exists():
-        shutil.copy2(SOURCE_TEMPLATE, TEMPLATE)
 
 
 def ensure_sheet(wb, name, headers):
@@ -213,44 +254,12 @@ def log(user, eq, typ, detail, imei=None):
         imei = ""
     n = max([int_or_zero(row[0].value) for row in ws.iter_rows(min_row=2)], default=0) + 1
     ws.append([n, eq, typ, now(), user, imei, detail])
-    wb.save(EXCEL)
-
-
-def save_pdf_backup(filename: str, pdf_path: Path):
-    if not pdf_path.exists():
-        return
-    import base64
-
-    wb = book()
-    ws = ensure_sheet(wb, "Actas PDF", ["Nombre del documento generado", "Contenido Base64"])
-    encoded = base64.b64encode(pdf_path.read_bytes()).decode("ascii")
-    for row in ws.iter_rows(min_row=2):
-        if clean(row[0].value) == filename:
-            row[1].value = encoded
-            wb.save(EXCEL)
-            return
-    ws.append([filename, encoded])
-    wb.save(EXCEL)
-
-
-def restore_pdf_from_backup(filename: str) -> Path | None:
-    import base64
-
-    if not EXCEL.exists():
-        return None
-    wb = book()
-    if "Actas PDF" not in wb.sheetnames:
-        return None
-    for row in wb["Actas PDF"].iter_rows(min_row=2, values_only=True):
-        if clean(row[0]) == filename and clean(row[1]):
-            path = ACTAS / filename
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(base64.b64decode(clean(row[1])))
-            return path
-    return None
+    save_book(wb)
 
 
 def prepare_database():
+    if app.config["WORKBOOK_IN_SUPABASE"]:
+        return
     initialize_runtime_files()
     ensure_assignments_schema()
     ensure_equipment_schema()
@@ -501,14 +510,6 @@ def movement_rows():
     return rows
 
 
-def acta_rows():
-    rows = []
-    for row in sheet_rows("Actas de Entrega"):
-        padded = (row + [""] * len(ACTAS_ENTREGA_HEADERS))[: len(ACTAS_ENTREGA_HEADERS)]
-        rows.append(dict(zip(ACTAS_ENTREGA_HEADERS, [clean(x) for x in padded])))
-    return rows
-
-
 def user_rows():
     rows = []
     for row in sheet_rows("Usuarios"):
@@ -543,7 +544,7 @@ def create_equipment(data):
             clean(data.get("observaciones")),
         ]
     )
-    wb.save(EXCEL)
+    save_book(wb)
     log(session["user"], next_id, "ALTA EQUIPO", "IMEI " + imei, imei)
 
 
@@ -608,7 +609,7 @@ def assign_equipment(data):
             "Asignacion desde Inventario Equipos / IMEI",
         ]
     )
-    wb.save(EXCEL)
+    save_book(wb)
     log(session["user"], eqid, "ASIGNACION", "Asignado a " + nombre, imei)
 
 
@@ -663,7 +664,7 @@ def change_state(imei: str, state: str, observation: str = "", release: bool = F
                 wa.delete_rows(idx, 1)
                 deleted += 1
 
-    wb.save(EXCEL)
+    save_book(wb)
     action = "RECUPERACION" if release else ("MANTENIMIENTO" if state == "Mantenimiento" else "BAJA" if state == "Baja" else "CAMBIO ESTADO")
     detail = state + (" | " + observation if observation else "")
     log(session["user"], int_or_zero(eqid), action, detail, imei)
@@ -690,7 +691,7 @@ def delete_assignment(imei: str):
         if clean(row[1].value) == imei:
             row[5].value = "Disponible"
             row[7].value = "Eliminacion manual de asignacion"
-    wb.save(EXCEL)
+    save_book(wb)
     log(session["user"], int_or_zero(eqid), "ELIMINACION", "Asignacion eliminada", imei)
 
 
@@ -710,7 +711,7 @@ def rehabilitate_equipment(imei: str, observation: str):
             row[5].value = "Disponible"
             row[7].value = observation
             break
-    wb.save(EXCEL)
+    save_book(wb)
     log(session["user"], imei, "REHABILITACION", "Equipo rehabilitado: " + observation, imei)
 
 
@@ -758,7 +759,7 @@ def import_equipment(path: Path):
         existing.add(imei)
         count += 1
         next_id += 1
-    wb.save(EXCEL)
+    save_book(wb)
     log(session["user"], "", "CARGA MASIVA", f"Equipos importados: {count}; omitidos: {skipped}")
     return count, skipped
 
@@ -794,6 +795,18 @@ def export_report_path() -> Path:
                 dst.number_format = src_cell.number_format
         dw.freeze_panes = "A2"
         dw.auto_filter.ref = dw.dimensions
+    if session.get("role") == "Administrador" and os.environ.get("SUPABASE_URL"):
+        records = ActaStorage().records()
+        ws = out.create_sheet("Actas de Entrega")
+        ws.append(ACTAS_ENTREGA_HEADERS + ["ID del documento", "Estado"])
+        for record in records:
+            ws.append([record[key] for key in (
+                "fecha", "usuario", "nombre", "dni", "fecha_entrega", "filename", "id", "status",
+            )])
+            for cell in ws[ws.max_row]:
+                cell.data_type = "s"
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
     fd, name = tempfile.mkstemp(prefix="Gestion_Celulares_Exportacion_", suffix=".xlsx")
     os.close(fd)
     path = Path(name)
@@ -801,8 +814,8 @@ def export_report_path() -> Path:
     return path
 
 
-def generate_acta_pdf_reportlab(pdf: Path, data: dict):
-    pdf.parent.mkdir(parents=True, exist_ok=True)
+def render_acta_pdf(data, regenerated=False):
+    pdf = BytesIO()
     styles = getSampleStyleSheet()
     normal = styles["Normal"]
     normal.fontName = "Helvetica"
@@ -829,7 +842,8 @@ def generate_acta_pdf_reportlab(pdf: Path, data: dict):
     )
 
     doc = SimpleDocTemplate(
-        str(pdf),
+        pdf,
+        invariant=1,
         pagesize=A4,
         rightMargin=1.6 * cm,
         leftMargin=1.6 * cm,
@@ -848,6 +862,11 @@ def generate_acta_pdf_reportlab(pdf: Path, data: dict):
         Spacer(1, 10),
         Paragraph("Datos del colaborador", section),
     ]
+
+    if regenerated:
+        story.insert(1, Paragraph(
+            "COPIA REGENERADA A PARTIR DEL HISTORIAL. SIN FIRMAS ORIGINALES.", normal
+        ))
 
     employee_rows = [
         ["Nombre y Apellidos", data["nombre"]],
@@ -915,9 +934,10 @@ def generate_acta_pdf_reportlab(pdf: Path, data: dict):
     )
     story.append(signatures)
     doc.build(story)
+    return pdf.getvalue()
 
 
-def generate_acta_pdf(imei: str, user: str) -> Path:
+def current_assignment_snapshot(imei):
     wb = book()
     wa = wb["Asignaciones"]
     ca = header_map(wa)
@@ -941,8 +961,8 @@ def generate_acta_pdf(imei: str, user: str) -> Path:
     if asign is None:
         raise ValueError("No se encontro una asignacion activa para el IMEI seleccionado.")
 
-    estado_equipo = ""
-    if "Inventario Equipos" in wb.sheetnames:
+    estado_equipo = clean(asign[ca["estado de equipo"]].value) if "estado de equipo" in ca else ""
+    if not estado_equipo and "Inventario Equipos" in wb.sheetnames:
         we = wb["Inventario Equipos"]
         ce = header_map(we)
         if "imei" in ce and "estado de equipo" in ce:
@@ -985,112 +1005,38 @@ def generate_acta_pdf(imei: str, user: str) -> Path:
         raise ValueError("La asignacion seleccionada no tiene numero celular.")
     if not estado_equipo:
         raise ValueError("No se encontro el Estado de equipo para el IMEI seleccionado.")
-    if not TEMPLATE.exists():
-        raise FileNotFoundError(f"No se encontro la plantilla: {TEMPLATE.name}")
-
-    n = max([int_or_zero(row[0].value) for row in wb["Actas"].iter_rows(min_row=2)], default=0) + 1
-    safe_name = "".join(c for c in nombre if c not in '<>:/\\|?*').strip() or "Sin Nombre"
-    pdf = ACTAS / f"ACTA DE ENTREGA - {safe_name}.pdf"
-    fecha_entrega = datetime.now().strftime("%d/%m/%Y")
-    repl = {
-        "{{Nombre y Apellidos}}": nombre,
-        "{{Cargo}}": cargo,
-        "{{DNI}}": dni,
-        "{{Modelo Asignado}}": modelo,
-        "{{Numero de IMEI}}": imei_acta,
-        "{{Número de IMEI}}": imei_acta,
-        "{{Estado de equipo}}": estado_equipo,
-        "{{Numero celular}}": celular,
-        "{{Número celular}}": celular,
-        "{{Operador}}": operador,
-        "{{Fecha de entrega}}": fecha_entrega,
+    return {
+        "nombre": nombre, "cargo": cargo, "dni": dni, "modelo": modelo,
+        "imei": imei_acta, "estado_equipo": estado_equipo, "celular": celular,
+        "operador": operador, "fecha_entrega": now(),
     }
 
-    generate_acta_pdf_reportlab(
-        pdf,
-        {
-            "nombre": nombre,
-            "cargo": cargo,
-            "dni": dni,
-            "modelo": modelo,
-            "imei": imei_acta,
-            "estado_equipo": estado_equipo,
-            "celular": celular,
-            "operador": operador,
-            "fecha_entrega": fecha_entrega,
-        },
-    )
 
-    wb = book()
-    fecha_generacion = datetime.now().strftime("%d/%m/%Y")
-    wb["Actas"].append([n, clean(asign[ca["id equipo"]].value), "Entrega", nombre, dni, fecha_generacion, pdf.name])
-    if "Actas de Entrega" not in wb.sheetnames:
-        ws = wb.create_sheet("Actas de Entrega")
-        ws.append(ACTAS_ENTREGA_HEADERS)
-    wb["Actas de Entrega"].append([fecha_generacion, user, nombre, dni, fecha_entrega, pdf.name])
-    wb.save(EXCEL)
-    save_pdf_backup(pdf.name, pdf)
-    return pdf
+def acta_filename(nombre):
+    safe_name = re.sub(r'[<>:/\\|?*"\x00-\x1f]', "", nombre).strip() or "Sin Nombre"
+    return f"ACTA DE ENTREGA - {safe_name[:180]}.pdf"
 
-    # Flujo historico local con Microsoft Word. Se conserva como referencia, pero
-    # la version web usa ReportLab para funcionar tambien en Vercel.
-    temp_ps = ACTAS / f".generar_acta_word_{n:05d}.ps1"
-    payload = ACTAS / f".acta_{n:05d}.json"
-    temp_docx = ACTAS / f".acta_template_{n:05d}.docx"
-    try:
-        if platform.system() != "Windows":
-            raise RuntimeError("La generacion del acta requiere Windows con Microsoft Word. En Vercel esta accion queda deshabilitada para pruebas.")
-        from app_celulares import materialize_acta_resources
 
-        materialize_acta_resources(temp_ps)
-        payload.write_text(json.dumps(repl, ensure_ascii=False), encoding="utf-8")
-        with zipfile.ZipFile(TEMPLATE, "r") as zin, zipfile.ZipFile(temp_docx, "w", zipfile.ZIP_DEFLATED) as zout:
-            for item in zin.infolist():
-                data = zin.read(item.filename)
-                if item.filename.endswith(".xml") or item.filename.endswith(".rels"):
-                    text = data.decode("utf-8", errors="ignore")
-                    for marker, value in repl.items():
-                        text = text.replace(marker, str(value or ""))
-                    data = text.encode("utf-8")
-                zout.writestr(item, data)
-        subprocess.run(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(temp_ps),
-                "-Template",
-                str(temp_docx),
-                "-OutputPdf",
-                str(pdf),
-                "-DataJson",
-                str(payload),
-            ],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        if not pdf.exists():
-            raise RuntimeError("Microsoft Word no genero el PDF esperado.")
-    finally:
-        for path in (payload, temp_ps, temp_docx):
-            try:
-                path.unlink()
-            except Exception:
-                pass
+def acta_csrf():
+    if "acta_csrf" not in session:
+        session["acta_csrf"] = secrets.token_urlsafe(32)
+    return session["acta_csrf"]
 
-    wb = book()
-    fecha_generacion = datetime.now().strftime("%d/%m/%Y")
-    wb["Actas"].append([n, clean(asign[ca["id equipo"]].value), "Entrega", nombre, dni, fecha_generacion, pdf.name])
-    if "Actas de Entrega" not in wb.sheetnames:
-        ws = wb.create_sheet("Actas de Entrega")
-        ws.append(ACTAS_ENTREGA_HEADERS)
-    wb["Actas de Entrega"].append([fecha_generacion, user, nombre, dni, fecha_entrega, pdf.name])
-    wb.save(EXCEL)
-    return pdf
+
+def check_acta_csrf():
+    token = session.get("acta_csrf")
+    if not token or not secrets.compare_digest(token.encode(), request.form.get("csrf", "").encode()):
+        abort(400)
+
+
+def require_acta_session(minimum=1):
+    # Verify the user's current workbook profile on each document request.
+    profiles = [row for row in sheet_rows("Usuarios")
+                if len(row) >= 2 and clean(row[0]) == session["user"]]
+    if len(profiles) != 1 or clean(profiles[0][1]) not in ROLES:
+        abort(403)
+    if level(clean(profiles[0][1])) < minimum:
+        abort(403)
 
 
 @app.context_processor
@@ -1106,6 +1052,8 @@ def inject_globals():
         "tipos_plan": TIPOS_PLAN,
         "gamas": GAMAS,
         "equip_states": EQUIP_STATES,
+        "acta_csrf": acta_csrf,
+        "new_acta_id": uuid4,
     }
 
 
@@ -1181,7 +1129,13 @@ def history_view():
 @app.route("/actas")
 @login_required
 def actas_view():
-    return render_template("actas.html", active_view="actas", actas=acta_rows())
+    require_acta_session()
+    try:
+        records = ActaStorage().records()
+    except StorageError as exc:
+        flash(str(exc), "error")
+        return render_template("actas.html", active_view="actas", actas=[]), 503
+    return render_template("actas.html", active_view="actas", actas=records)
 
 
 @app.route("/usuarios")
@@ -1292,27 +1246,98 @@ def assignment_delete(imei):
 @login_required
 @role_required(2)
 def assignment_acta(imei):
+    require_acta_session(2)
+    check_acta_csrf()
     try:
-        pdf = generate_acta_pdf(imei, session["user"])
-        flash(f"Acta generada: {pdf.name}", "success")
-    except Exception as exc:
+        acta_id = str(UUID(request.form.get("acta_id", "")))
+    except ValueError:
+        abort(400)
+    try:
+        storage = ActaStorage()
+        record = storage.record(acta_id)
+        if record is None:
+            snapshot = current_assignment_snapshot(imei)
+            storage.reserve({
+                "id": acta_id, "source": "nueva", "fecha": snapshot["fecha_entrega"],
+                "fecha_entrega": snapshot["fecha_entrega"], "usuario": session["user"],
+                "nombre": snapshot["nombre"], "dni": snapshot["dni"],
+                "filename": acta_filename(snapshot["nombre"]), "snapshot": snapshot,
+            })
+            record = storage.record(acta_id)
+        if (record["source"] != "nueva" or record["usuario"] != session["user"]
+                or record["snapshot"]["imei"] != imei):
+            abort(409)
+        if storage.pdf(acta_id, "original") is None:
+            storage.upload(acta_id, "original", render_acta_pdf(record["snapshot"]))
+        flash(f"Acta generada: {record['filename']}", "success")
+        return redirect(url_for("acta_pdf", acta_id=acta_id), code=303)
+    except (StorageError, ValueError) as exc:
         flash(str(exc), "error")
-    return redirect(url_for("assignments_view"))
+    return redirect(url_for("assignments_view"), code=303)
+
+
+@app.route("/actas/documento/<uuid:acta_id>")
+@login_required
+def acta_pdf(acta_id):
+    require_acta_session()
+    try:
+        storage = ActaStorage()
+        record = storage.record(acta_id)
+        if not record:
+            abort(404)
+        pdf = storage.pdf(acta_id, "original")
+        if pdf is None:
+            pdf = storage.pdf(acta_id, "regenerada")
+        if pdf is None:
+            flash("El PDF de esta acta está pendiente. Consulte su estado en el listado.", "error")
+            return redirect(url_for("actas_view"))
+        response = send_file(
+            BytesIO(pdf), mimetype="application/pdf", as_attachment=False,
+            download_name=record["filename"], conditional=True,
+        )
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+    except StorageError as exc:
+        flash(str(exc), "error")
+        return redirect(url_for("actas_view"))
+
+
+@app.route("/actas/documento/<uuid:acta_id>/regenerar", methods=["POST"])
+@login_required
+@role_required(3)
+def acta_regenerate(acta_id):
+    require_acta_session(3)
+    check_acta_csrf()
+    try:
+        storage = ActaStorage()
+        record = storage.record(acta_id)
+        if not record:
+            abort(404)
+        if not record["snapshot"]:
+            flash("El historial es insuficiente para regenerar el acta.", "error")
+            return redirect(url_for("actas_view"), code=303)
+        original = storage.pdf(acta_id, "original")
+        if original is None and storage.pdf(acta_id, "regenerada") is None:
+            storage.upload(acta_id, "regenerada", render_acta_pdf(record["snapshot"], regenerated=True))
+        return redirect(url_for("acta_pdf", acta_id=acta_id), code=303)
+    except (StorageError, ValueError) as exc:
+        flash(str(exc), "error")
+        return redirect(url_for("actas_view"), code=303)
 
 
 @app.route("/actas/<path:filename>")
 @login_required
 def acta_download(filename):
-    safe = Path(filename).name
-    path = ACTAS / safe
-    if not path.exists():
-        restored = restore_pdf_from_backup(safe)
-        if restored and restored.exists():
-            path = restored
-    if not path.exists():
-        flash("No se encontro el PDF solicitado.", "error")
-        return redirect(url_for("actas_view"))
-    return send_file(path, as_attachment=False)
+    require_acta_session()
+    try:
+        records = [record for record in ActaStorage().records() if record["filename"] == filename]
+        if len(records) == 1:
+            return redirect(url_for("acta_pdf", acta_id=records[0]["id"]))
+        flash("Seleccione el acta por su registro en el listado.", "error")
+    except StorageError as exc:
+        flash(str(exc), "error")
+    return redirect(url_for("actas_view"))
 
 
 @app.route("/export")
@@ -1339,7 +1364,7 @@ def user_create():
         flash("El usuario ya existe.", "error")
         return redirect(url_for("users_view"))
     ws.append([username, role, sha(password)])
-    wb.save(EXCEL)
+    save_book(wb)
     log(session["user"], "", "USUARIO", "Creado " + username)
     flash("Usuario creado correctamente.", "success")
     return redirect(url_for("users_view"))
@@ -1358,7 +1383,7 @@ def user_delete(username):
         if clean(ws.cell(idx, 1).value) == username:
             ws.delete_rows(idx)
             break
-    wb.save(EXCEL)
+    save_book(wb)
     log(session["user"], "", "USUARIO", "Eliminado " + username)
     flash("Usuario eliminado correctamente.", "success")
     return redirect(url_for("users_view"))
